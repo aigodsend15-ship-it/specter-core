@@ -72,6 +72,56 @@ class BridgeJobStateTests(unittest.TestCase):
         self.assertEqual(fB['state'], JobState.FAILED.value)
         self.assertEqual(fB['error_message'], 'Execution failed')
 
+    def test_delayed_failure_preserves_success(self):
+        job = self.manager.submit_job('key-success', {'val': 123})
+        job_id = job['job_id']
+        epoch = self.manager.claim_job(job_id, 'worker-success')['lease_epoch']
+        self.manager.start_running(job_id, epoch)
+        succeeded = self.manager.complete_job(job_id, epoch, {'status': 'ok'}, 'a' * 64)
+
+        with self.assertRaises(InvalidTransitionError):
+            self.manager.fail_job(job_id, 'Delayed failure', lease_epoch=epoch)
+
+        self.assertEqual(self.manager.get_job(job_id), succeeded)
+
+    def test_delayed_failure_preserves_timeout(self):
+        job = self.manager.submit_job('key-expired', {'val': 123}, timeout_seconds=-1)
+        job_id = job['job_id']
+        epoch = self.manager.claim_job(job_id, 'worker-expired')['lease_epoch']
+        self.assertEqual(self.manager.check_timeouts(), 1)
+        timed_out = self.manager.get_job(job_id)
+        self.assertEqual(timed_out['state'], JobState.TIMED_OUT.value)
+
+        with self.assertRaises(InvalidTransitionError):
+            self.manager.fail_job(job_id, 'Delayed failure', lease_epoch=epoch)
+
+        self.assertEqual(self.manager.get_job(job_id), timed_out)
+
+    def test_duplicate_failure_preserves_original(self):
+        job = self.manager.submit_job('key-failed', {'val': 123})
+        job_id = job['job_id']
+        failed = self.manager.fail_job(job_id, 'Original failure')
+        self.assertEqual(failed['state'], JobState.FAILED.value)
+
+        with self.assertRaises(InvalidTransitionError):
+            self.manager.fail_job(job_id, 'Duplicate failure')
+
+        self.assertEqual(self.manager.get_job(job_id), failed)
+
+    def test_running_job_can_fail_with_current_lease(self):
+        job = self.manager.submit_job('key-running-failure', {'val': 123})
+        job_id = job['job_id']
+        epoch = self.manager.claim_job(job_id, 'worker-running')['lease_epoch']
+        running = self.manager.start_running(job_id, epoch)
+
+        with self.assertRaises(StaleLeaseEpochError):
+            self.manager.fail_job(job_id, 'Stale failure', lease_epoch=epoch - 1)
+        self.assertEqual(self.manager.get_job(job_id), running)
+
+        failed = self.manager.fail_job(job_id, 'Current failure', lease_epoch=epoch)
+        self.assertEqual(failed['state'], JobState.FAILED.value)
+        self.assertEqual(failed['error_message'], 'Current failure')
+
     def test_stale_lease_epoch_rejection(self):
         j = self.manager.submit_job('key-stale', {'val': 123})
         c1 = self.manager.claim_job(j['job_id'], 'worker-1')

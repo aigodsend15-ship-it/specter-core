@@ -1,19 +1,48 @@
 # -*- coding: utf-8 -*-
 import unittest
+import json
 import tempfile
 import shutil
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from mesh_broker_bridge import UnifiedMeshCoordinator, PayloadConflictError
+from state_checkpoint_engine import ConcurrencyError, StateCheckpointEngine
 
 
 class MeshBrokerBridgeTests(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = Path(tempfile.mkdtemp(prefix='specter_test_bridge_'))
         self.db_file = self.tmp_dir / 'test_bridge.sqlite3'
-        self.coord = UnifiedMeshCoordinator(db_path=self.db_file)
+        self.coord = self._coordinator()
+
+    def _coordinator(self):
+        # These tests never dispatch providers or use the default blob directory.
+        return UnifiedMeshCoordinator(
+            db_path=self.db_file,
+            matrix=object(),
+            checkpoint_engine=StateCheckpointEngine(
+                db_path=self.db_file,
+                blob_store=self.tmp_dir / 'blobs'
+            )
+        )
+
+    def _outbox(self, key):
+        with closing(sqlite3.connect(self.db_file)) as conn:
+            conn.row_factory = sqlite3.Row
+            return conn.execute(
+                'SELECT * FROM mesh_outbox WHERE idempotency_key = ?', (key,)
+            ).fetchone()
+
+    def _pending_outbox(self, key):
+        with self.assertRaisesRegex(RuntimeError, 'Simulated crash'):
+            self.coord.submit_goal('Meta pendente', key, _simulate_crash_before_outbox_dispatch=True)
+        row = self._outbox(key)
+        self.assertEqual(row['status'], 'PENDING')
+        return row
 
     def tearDown(self):
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
@@ -23,7 +52,9 @@ class MeshBrokerBridgeTests(unittest.TestCase):
         self.assertEqual(res1['status'], 'QUEUED')
         self.assertIsNotNone(res1['task_id'])
 
+        dispatched_at = self._outbox('idem-1001')['dispatched_at']
         res2 = self.coord.submit_goal('Meta de teste de idempotencia', 'idem-1001')
+        self.assertEqual(self._outbox('idem-1001')['dispatched_at'], dispatched_at)
         self.assertEqual(res1['task_id'], res2['task_id'])
         self.assertEqual(res1['semantic_memory_id'], res2['semantic_memory_id'])
 
@@ -62,7 +93,7 @@ class MeshBrokerBridgeTests(unittest.TestCase):
         errors = []
 
         def worker(thread_idx):
-            coord = UnifiedMeshCoordinator(db_path=self.db_file)
+            coord = self._coordinator()
             barrier.wait()
             try:
                 res = coord.submit_goal('Meta Paralela Concorrente', 'idem-parallel-1')
@@ -141,7 +172,7 @@ class MeshBrokerBridgeTests(unittest.TestCase):
         self.assertEqual(len(events_before), 0)
 
         # 3. Processo de recuperação/reconciliação pós-queda
-        recovered_coord = UnifiedMeshCoordinator(db_path=self.db_file)
+        recovered_coord = self._coordinator()
         reconciled_count = recovered_coord.reconcile_outbox()
         self.assertEqual(reconciled_count, 1)
 
@@ -164,6 +195,77 @@ class MeshBrokerBridgeTests(unittest.TestCase):
         self.assertEqual(second_reconcile, 0)
         events_final = recovered_coord.checkpoint_engine.get_aggregate_events(task_id)
         self.assertEqual(len(events_final), 1)
+
+    def test_submit_conflict_does_not_ack_different_payload(self):
+        engine = self.coord.checkpoint_engine
+        append_event = engine.append_event
+
+        def competing_append(**kwargs):
+            append_event(**{**kwargs, 'payload': {'goal': 'Different event'}})
+            return append_event(**kwargs)
+
+        key = 'submit-conflict'
+        with patch.object(engine, 'append_event', side_effect=competing_append):
+            with self.assertRaises(ConcurrencyError):
+                self.coord.submit_goal('Meta pendente', key)
+
+        row = self._outbox(key)
+        self.assertEqual(row['status'], 'PENDING')
+        self.assertIsNone(row['dispatched_at'])
+        with self.assertRaises(ConcurrencyError):
+            self.coord.submit_goal('Meta pendente', key)
+        events = engine.get_aggregate_events(row['aggregate_id'])
+        self.assertEqual([e.payload for e in events], [{'goal': 'Different event'}])
+
+    def test_replay_conflicts_stay_pending_and_do_not_block_unrelated_rows(self):
+        engine = self.coord.checkpoint_engine
+        wrong_payload = self._pending_outbox('wrong-payload')
+        wrong_version = self._pending_outbox('wrong-version')
+        healthy = self._pending_outbox('healthy')
+        engine.append_event(
+            wrong_payload['aggregate_id'], wrong_payload['event_type'], {'other': True}, 1
+        )
+        engine.append_event(wrong_version['aggregate_id'], 'another.event', {}, 1)
+        engine.append_event(
+            wrong_version['aggregate_id'], wrong_version['event_type'],
+            json.loads(wrong_version['payload_json']), 2
+        )
+
+        with self.assertLogs('mesh_broker_bridge', level='WARNING') as logs:
+            self.assertEqual(self.coord.reconcile_outbox(), 1)
+
+        self.assertEqual(len(logs.output), 2)
+        for row in (wrong_payload, wrong_version):
+            still_pending = self._outbox(row['idempotency_key'])
+            self.assertEqual(still_pending['status'], 'PENDING')
+            self.assertIsNone(still_pending['dispatched_at'])
+        self.assertEqual(self._outbox(healthy['idempotency_key'])['status'], 'DISPATCHED')
+
+    def test_replay_acks_exact_canonical_event_after_interrupted_ack(self):
+        row = self._pending_outbox('after-append')
+        engine = self.coord.checkpoint_engine
+        payload = dict(reversed(list(json.loads(row['payload_json']).items())))
+        event = engine.append_event(row['aggregate_id'], row['event_type'], payload, 1)
+        later = engine.append_event(row['aggregate_id'], 'later.event', {}, 2)
+
+        self.assertEqual(self._coordinator().reconcile_outbox(), 1)
+        self.assertEqual(self._outbox(row['idempotency_key'])['status'], 'DISPATCHED')
+        events = engine.get_aggregate_events(row['aggregate_id'])
+        self.assertEqual([e.event_id for e in events], [event.event_id, later.event_id])
+
+    def test_submit_acks_exact_event_after_concurrent_append(self):
+        engine = self.coord.checkpoint_engine
+        append_event = engine.append_event
+
+        def matching_append(**kwargs):
+            append_event(**kwargs)
+            return append_event(**kwargs)
+
+        with patch.object(engine, 'append_event', side_effect=matching_append):
+            result = self.coord.submit_goal('Meta concorrente', 'exact-race')
+
+        self.assertEqual(self._outbox('exact-race')['status'], 'DISPATCHED')
+        self.assertEqual(len(engine.get_aggregate_events(result['task_id'])), 1)
 
 
 if __name__ == '__main__':
