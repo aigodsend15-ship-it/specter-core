@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<meta name="description" content="Correções e testes de confiabilidade no Specter Core.">
+<link rel="icon" href="data:,">
+<title>Specter Core: confiabilidade</title>
+<style>
+:root{color-scheme:dark;background:#0c1220;color:#edf3ff;font:1.05rem/1.6 system-ui,sans-serif}
+body{margin:0 auto;padding:2rem 1.25rem;max-width:42rem}
+h1,h2{line-height:1.2}h1{font-size:clamp(2rem,6vw,3rem);margin-bottom:.6rem}h2{font-size:1.35rem}
+a{color:#a1d6ff;text-underline-offset:.2em}a:focus-visible{outline:2px solid #fff;outline-offset:4px}
+section{border-top:1px solid #34425b;margin-top:1.6rem;padding-top:.45rem}
+footer{color:#c1cee3;margin-top:2rem;font-size:.9rem}
+</style>
+</head>
+<body>
+<nav aria-label="Navegação"><a href="../">← Página inicial</a></nav>
+<main>
+<header><h1>Specter Core: confiabilidade</h1>
+<p>Como o projeto evita registrar entregas que não aconteceram e preserva o estado de tarefas já encerradas.</p></header>
+<section><h2>Entrega confirmada antes de fechar a fila</h2>
+<p>O <em>outbox</em>, a fila persistente de eventos, só marca uma entrega como concluída ao gravar o evento ou confirmar que o registro já contém o mesmo agregado, versão, tipo e conteúdo. Um conflito sem essa confirmação mantém o item pendente para investigação.</p></section>
+<section><h2>Uma falha tardia não reabre a tarefa</h2>
+<p>Se um aviso de falha chega após a tarefa do bridge atingir um estado final, esse estado é preservado.</p>
+<p><a href="https://github.com/aigodsend15-ship-it/specter-core/pull/10">PR #10: correções de entrega e estado</a></p></section>
+<section><h2>O que foi verificado</h2>
+<p><strong>18 testes direcionados:</strong> nove do bridge e nove do outbox. O <a href="https://github.com/aigodsend15-ship-it/specter-core/pull/11">PR #11</a> levou os testes ao <a href="https://github.com/aigodsend15-ship-it/specter-core/actions">GitHub Actions</a>. Referência: <code>7b01718</code> na <code>main</code>.</p>
+<p>O gateway também retornou HTTP 200 na verificação de saúde e em uma requisição sintética local, no modo de simulação. Esta página é estática: não expõe o gateway nem verifica provedores reais ou um backend em produção.</p></section>
+</main>
+<footer>Projeto de Guilherme Peralta Novaes.</footer>
+</body>
+</html>
