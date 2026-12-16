@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import json
+import logging
 import uuid
 import sqlite3
 import asyncio
@@ -26,7 +27,10 @@ if str(CORE_DIR) not in sys.path:
 from autonomous_broker import Broker, canonical, digest
 from semantic_memory_nexus import SemanticMemoryNexus, DSLCodec, DSLFrame
 from oss_provider_matrix import OSSProviderMatrix, create_default_matrix, ExecutionRequest, ExecutionResponse
-from state_checkpoint_engine import StateCheckpointEngine, StateSnapshot, ConcurrencyError
+from state_checkpoint_engine import StateCheckpointEngine, StateSnapshot, ConcurrencyError, canonical_json
+
+
+logger = logging.getLogger(__name__)
 
 
 class PayloadConflictError(ValueError):
@@ -80,53 +84,74 @@ class UnifiedMeshCoordinator:
             CREATE INDEX IF NOT EXISTS idx_mesh_outbox_agg ON mesh_outbox(aggregate_id);
             """)
 
+    def _dispatch_outbox(
+        self, outbox_id: str, aggregate_id: str, event_type: str, payload_json: str
+    ) -> bool:
+        """Confirma somente o mesmo evento; retorna True se promoveu PENDING."""
+        payload = json.loads(payload_json)
+        expected_version = 1
+        try:
+            self.checkpoint_engine.append_event(
+                aggregate_id=aggregate_id,
+                event_type=event_type,
+                payload=payload,
+                expected_version=expected_version
+            )
+        except ConcurrencyError:
+            # A versao ocupada pode pertencer a outro evento. Releia apos o conflito.
+            expected_payload = canonical_json(payload)
+            if not any(
+                event.aggregate_id == aggregate_id
+                and event.expected_version == expected_version
+                and event.event_type == event_type
+                and canonical_json(event.payload) == expected_payload
+                for event in self.checkpoint_engine.get_aggregate_events(aggregate_id)
+            ):
+                raise
+
+        # Uma leitura antiga nao pode confirmar uma intencao que mudou.
+        identity = (outbox_id, aggregate_id, event_type, payload_json)
+        with closing(self._get_connection()) as conn, conn:
+            updated = conn.execute(
+                """UPDATE mesh_outbox SET status = 'DISPATCHED', dispatched_at = ?
+                   WHERE outbox_id = ? AND aggregate_id = ? AND event_type = ?
+                     AND payload_json = ? AND status = 'PENDING'""",
+                (time.time(), *identity)
+            )
+            if updated.rowcount == 1:
+                return True
+
+            already_dispatched = conn.execute(
+                """SELECT 1 FROM mesh_outbox
+                   WHERE outbox_id = ? AND aggregate_id = ? AND event_type = ?
+                     AND payload_json = ? AND status = 'DISPATCHED'""",
+                identity
+            ).fetchone()
+            if already_dispatched is None:
+                raise ConcurrencyError(f"Outbox '{outbox_id}' changed before acknowledgment")
+            return False
+
     def reconcile_outbox(self, max_batch: int = 50) -> int:
         """
-        Varre entradas de outbox com status PENDING e publica de forma idempotente
-        no checkpoint_engine (event_log).
-        Se a publicacao ja existir ou suceder, marca como DISPATCHED.
-        Retorna o numero de eventos reconciliados com sucesso.
+        Publica entradas PENDING e confirma apenas eventos comprovados.
+        Conflitos permanecem pendentes, sao registrados e nao param o lote.
+        Entradas conflitantes ainda contam para o limite do lote.
+        Retorna o numero de entradas promovidas para DISPATCHED.
         """
         with closing(self._get_connection()) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT * FROM mesh_outbox WHERE status = 'PENDING' ORDER BY created_at ASC LIMIT ?",
+            rows = conn.execute(
+                """SELECT outbox_id, aggregate_id, event_type, payload_json
+                   FROM mesh_outbox WHERE status = 'PENDING' ORDER BY created_at, outbox_id LIMIT ?""",
                 (max_batch,)
-            )
-            rows = cursor.fetchall()
+            ).fetchall()
 
         reconciled = 0
         for row in rows:
-            outbox_id = row['outbox_id']
-            agg_id = row['aggregate_id']
-            event_type = row['event_type']
-            payload = json.loads(row['payload_json'])
-
-            # Verifica se o evento ja existe no event_log para este agregado
-            existing_events = self.checkpoint_engine.get_aggregate_events(agg_id)
-            goal_created_exists = any(e.event_type == event_type for e in existing_events)
-
-            if not goal_created_exists:
-                # TOCTOU guard: lock-protected append_event
-                # Se for goal.created com versao esperada 1
-                try:
-                    self.checkpoint_engine.append_event(
-                        aggregate_id=agg_id,
-                        event_type=event_type,
-                        payload=payload,
-                        expected_version=1
-                    )
-                except ConcurrencyError:
-                    # Concorrencia: outro processo acabou de registrar
-                    pass
-
-            with closing(self._get_connection()) as conn, conn:
-                conn.execute(
-                    "UPDATE mesh_outbox SET status = 'DISPATCHED', dispatched_at = ? WHERE outbox_id = ?",
-                    (time.time(), outbox_id)
-                )
-            reconciled += 1
-
+            try:
+                if self._dispatch_outbox(*row):
+                    reconciled += 1
+            except ConcurrencyError as exc:
+                logger.warning("Outbox %s not acknowledged: %s", row['outbox_id'], exc)
         return reconciled
 
     def submit_goal(
@@ -286,26 +311,8 @@ class UnifiedMeshCoordinator:
         if _simulate_crash_before_outbox_dispatch:
             raise RuntimeError("Simulated crash between task commit and outbox event dispatch")
 
-        # 4. Despacho do Outbox: registrar evento no checkpoint engine e marcar DISPATCHED
-        events = self.checkpoint_engine.get_aggregate_events(task_id)
-        if not any(e.event_type == event_type for e in events):
-            try:
-                self.checkpoint_engine.append_event(
-                    aggregate_id=task_id,
-                    event_type=event_type,
-                    payload=event_payload,
-                    expected_version=1
-                )
-            except ConcurrencyError:
-                # Outra thread/processo concorrente ja gravou a versao 1
-                pass
-
-        # Marca como DISPATCHED
-        with closing(self._get_connection()) as conn, conn:
-            conn.execute(
-                "UPDATE mesh_outbox SET status = 'DISPATCHED', dispatched_at = ? WHERE idempotency_key = ?",
-                (time.time(), idempotency_key)
-            )
+        # 4. Confirma somente apos persistir ou comprovar o mesmo evento.
+        self._dispatch_outbox(outbox_id, task_id, event_type, payload_json)
 
         return {
             "task_id": task_id,
