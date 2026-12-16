@@ -275,6 +275,10 @@ class BridgeJobManager:
                     conn.rollback()
                     raise StaleLeaseEpochError('Stale lease epoch for fail')
 
+                current_state = row['state']
+                if JobState.FAILED.value not in VALID_TRANSITIONS.get(current_state, ()):
+                    raise InvalidTransitionError(f"Invalid transition from {current_state} to FAILED")
+
                 conn.execute("""
                 UPDATE bridge_jobs
                 SET state = ?, updated_at = ?, error_message = ?
