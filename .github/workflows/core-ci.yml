@@ -1,0 +1,76 @@
+name: Core reliability CI
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sqlite-unit-tests:
+    name: SQLite reliability (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Public repository checkout; no credential helper or token is used.
+      - name: Check out the exact event commit
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+        shell: bash
+        run: |
+          git init --quiet
+          git -c credential.helper= fetch --quiet --no-tags --depth=1 \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git -c core.hooksPath=/dev/null checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+
+      - name: Test bridge job lifecycle and mesh outbox
+        shell: bash
+        run: |
+          /usr/bin/python3 -B -I - <<'PY'
+          import sys
+          import tempfile
+          import unittest
+          from pathlib import Path
+          from unittest.mock import patch
+
+          if sys.version_info[:2] != (3, 12):
+              raise SystemExit(f"Expected Python 3.12, got {sys.version}")
+
+          core = Path("Core").resolve()
+          sys.path.insert(0, str(core))
+          import mesh_broker_bridge
+
+          # Main's original mesh tests do not inject these fixtures themselves.
+          # Never construct the default provider matrix or write a default blob store.
+          checkpoint = mesh_broker_bridge.StateCheckpointEngine
+          with tempfile.TemporaryDirectory(prefix="specter-ci-") as tmp:
+              with (
+                  patch.object(mesh_broker_bridge, "create_default_matrix", return_value=object()),
+                  patch.object(
+                      mesh_broker_bridge,
+                      "StateCheckpointEngine",
+                      side_effect=lambda db_path: checkpoint(db_path, Path(tmp) / "blobs"),
+                  ),
+              ):
+                  suite = unittest.TestSuite()
+                  for directory, pattern in (
+                      (core / "sol_bridge_v2", "test_bridge_job_state.py"),
+                      (core, "test_mesh_broker_bridge.py"),
+                  ):
+                      found = unittest.TestLoader().discover(str(directory), pattern=pattern)
+                      if not found.countTestCases():
+                          raise SystemExit(f"No tests discovered for {pattern}")
+                      suite.addTests(found)
+                  result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(0 if result.wasSuccessful() else 1)
+          PY
